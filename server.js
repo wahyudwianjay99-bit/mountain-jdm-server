@@ -21,4 +21,8 @@ io.on("connection",socket=>{
  socket.on("leaveRoom",c=>{removePlayer(socket,c);socket.data.room=null;});
  socket.on("disconnect",()=>{if(socket.data.room)removePlayer(socket,socket.data.room);});
 });
-const port=process.env.PORT||3000;server.listen(port,()=>console.log("Racing server listening on "+port));
+const port = process.env.PORT || 3000;
+
+server.listen(port, "0.0.0.0", () => {
+  console.log("Racing server listening on " + port);
+});
