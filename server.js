@@ -24,8 +24,46 @@ const io = new Server(server, {
 const rooms = new Map();
 const MAX_PLAYERS = 10;
 
+const MAX_HP = 100;
+const PUNCH_DAMAGE = 15;
+const PUNCH_RANGE = 2.8;
+const PUNCH_COOLDOWN = 650;
+const PUNCH_ANGLE = Math.cos(55 * Math.PI / 180);
+
 function makeCode() {
   return Math.random().toString(36).slice(2, 8).toUpperCase();
+}
+
+function getFreeSlot(room) {
+  const used = new Set(
+    [...room.players.values()].map(player => player.slot)
+  );
+
+  for (let i = 1; i <= MAX_PLAYERS; i++) {
+    if (!used.has(i)) return i;
+  }
+
+  return MAX_PLAYERS + 1;
+}
+
+function makePlayer(profile, room) {
+  return {
+    name: String(profile.name || "Player").slice(0, 16),
+    color: profile.color || "#ffad54",
+    slot: getFreeSlot(room),
+
+    x: 0,
+    y: 0,
+    z: 5,
+    rot: 0,
+
+    vehicle: null,
+    moving: false,
+    jumping: false,
+
+    hp: MAX_HP,
+    lastPunch: 0
+  };
 }
 
 function makeVehicles() {
@@ -57,12 +95,18 @@ function publicPlayers(room) {
       id,
       name: p.name,
       color: p.color,
+      slot: p.slot,
+
       x: p.x,
       y: p.y,
       z: p.z,
       rot: p.rot,
+
       vehicle: p.vehicle,
-      moving: p.moving
+      moving: p.moving,
+      jumping: p.jumping,
+
+      hp: p.hp
     };
   }
 
@@ -148,16 +192,7 @@ io.on("connection", socket => {
       vehicles: makeVehicles()
     };
 
-    room.players.set(socket.id, {
-      name: String(profile.name || "Player").slice(0, 16),
-      color: profile.color || "#ffad54",
-      x: 0,
-      y: 0,
-      z: 5,
-      rot: 0,
-      vehicle: null,
-      moving: false
-    });
+    room.players.set(socket.id, makePlayer(profile, room));
 
     rooms.set(code, room);
 
@@ -186,16 +221,7 @@ io.on("connection", socket => {
       });
     }
 
-    room.players.set(socket.id, {
-      name: String(data.name || "Player").slice(0, 16),
-      color: data.color || "#54a8ff",
-      x: 0,
-      y: 0,
-      z: 5,
-      rot: 0,
-      vehicle: null,
-      moving: false
-    });
+    room.players.set(socket.id, makePlayer(data, room));
 
     socket.join(code);
     socket.data.room = code;
@@ -209,22 +235,34 @@ io.on("connection", socket => {
     const room = rooms.get(code);
 
     if (!room) {
-      return callback?.({ ok: false, error: "Dunia tidak ditemukan." });
+      return callback?.({
+        ok: false,
+        error: "Dunia tidak ditemukan."
+      });
     }
 
     const player = room.players.get(socket.id);
     const vehicle = room.vehicles.get(String(vehicleId));
 
     if (!player || !vehicle) {
-      return callback?.({ ok: false, error: "Mobil tidak ditemukan." });
+      return callback?.({
+        ok: false,
+        error: "Mobil tidak ditemukan."
+      });
     }
 
     if (vehicle.occupiedBy && vehicle.occupiedBy !== socket.id) {
-      return callback?.({ ok: false, error: "Mobil sedang digunakan." });
+      return callback?.({
+        ok: false,
+        error: "Mobil sedang digunakan."
+      });
     }
 
     if (player.vehicle) {
-      return callback?.({ ok: false, error: "Kamu sudah berada di mobil." });
+      return callback?.({
+        ok: false,
+        error: "Kamu sudah berada di mobil."
+      });
     }
 
     const distance = Math.hypot(
@@ -233,7 +271,10 @@ io.on("connection", socket => {
     );
 
     if (distance > 6) {
-      return callback?.({ ok: false, error: "Dekati mobil terlebih dahulu." });
+      return callback?.({
+        ok: false,
+        error: "Dekati mobil terlebih dahulu."
+      });
     }
 
     vehicle.occupiedBy = socket.id;
@@ -243,7 +284,10 @@ io.on("connection", socket => {
     player.z = vehicle.z;
     player.rot = vehicle.rot;
 
-    callback?.({ ok: true, vehicle: publicVehicles(room)[vehicle.id] });
+    callback?.({
+      ok: true,
+      vehicle: publicVehicles(room)[vehicle.id]
+    });
 
     updateRoom(code);
   });
@@ -301,6 +345,7 @@ io.on("connection", socket => {
         player.z = vehicle.z;
         player.rot = vehicle.rot;
         player.moving = Boolean(data.moving);
+        player.jumping = false;
 
         socket.to(code).emit("vehicleUpdate", {
           ...vehicle,
@@ -309,10 +354,11 @@ io.on("connection", socket => {
       }
     } else {
       player.x = Number(data.x) || 0;
-      player.y = Number(data.y) || 0;
+      player.y = Math.max(0, Math.min(2.5, Number(data.y) || 0));
       player.z = Number(data.z) || 0;
       player.rot = Number(data.rot) || 0;
       player.moving = Boolean(data.moving);
+      player.jumping = Boolean(data.jumping);
 
       if (requestedVehicle) {
         player.vehicle = null;
@@ -323,6 +369,90 @@ io.on("connection", socket => {
       id: socket.id,
       ...player
     });
+  });
+
+  // Sistem pukulan PvP
+  socket.on("punch", targetId => {
+    const code = socket.data.room;
+    const room = rooms.get(code);
+
+    if (!room || !targetId) return;
+
+    const attacker = room.players.get(socket.id);
+    const target = room.players.get(String(targetId));
+
+    if (!attacker || !target) return;
+    if (attacker === target) return;
+    if (attacker.vehicle || target.vehicle) return;
+    if (attacker.hp <= 0 || target.hp <= 0) return;
+
+    const now = Date.now();
+
+    if (now - attacker.lastPunch < PUNCH_COOLDOWN) {
+      return;
+    }
+
+    const dx = target.x - attacker.x;
+    const dz = target.z - attacker.z;
+    const distance = Math.hypot(dx, dz);
+
+    if (distance > PUNCH_RANGE || distance < 0.01) {
+      return;
+    }
+
+    // Pastikan target berada di depan arah hadap penyerang.
+    const forwardX = Math.sin(attacker.rot);
+    const forwardZ = Math.cos(attacker.rot);
+
+    const dot = (
+      (dx / distance) * forwardX +
+      (dz / distance) * forwardZ
+    );
+
+    if (dot < PUNCH_ANGLE) return;
+
+    attacker.lastPunch = now;
+    target.hp = Math.max(0, target.hp - PUNCH_DAMAGE);
+
+    io.to(code).emit("playerDamaged", {
+      attackerId: socket.id,
+      targetId: String(targetId),
+      damage: PUNCH_DAMAGE,
+      hp: target.hp
+    });
+
+    updateRoom(code);
+
+    if (target.hp <= 0) {
+      io.to(code).emit("playerKnockedOut", {
+        playerId: String(targetId)
+      });
+
+      const knockedOutPlayer = target;
+
+      setTimeout(() => {
+        const currentRoom = rooms.get(code);
+        if (!currentRoom) return;
+
+        const currentPlayer = currentRoom.players.get(String(targetId));
+
+        if (currentPlayer !== knockedOutPlayer) return;
+        if (currentPlayer.hp > 0) return;
+
+        currentPlayer.hp = MAX_HP;
+        currentPlayer.x = 0;
+        currentPlayer.y = 0;
+        currentPlayer.z = 5;
+        currentPlayer.moving = false;
+        currentPlayer.jumping = false;
+
+        updateRoom(code);
+
+        io.to(code).emit("playerRespawned", {
+          playerId: String(targetId)
+        });
+      }, 3000);
+    }
   });
 
   socket.on("leaveRoom", code => {
