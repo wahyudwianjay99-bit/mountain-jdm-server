@@ -1,3 +1,4 @@
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -21,21 +22,21 @@ const io = new Server(server, {
 });
 
 const rooms = new Map();
+
 const MAX_PLAYERS = 10;
 const MAX_HP = 100;
 const PUNCH_DAMAGE = 15;
 const PUNCH_RANGE = 2.8;
 const PUNCH_COOLDOWN = 650;
 const PUNCH_ANGLE = Math.cos(55 * Math.PI / 180);
+const RESPAWN_TIME = 5000;
 
 function makeCode() {
   return Math.random().toString(36).slice(2, 8).toUpperCase();
 }
 
 function getFreeSlot(room) {
-  const used = new Set(
-    [...room.players.values()].map(p => p.slot)
-  );
+  const used = new Set([...room.players.values()].map(p => p.slot));
 
   for (let i = 1; i <= MAX_PLAYERS; i++) {
     if (!used.has(i)) return i;
@@ -49,16 +50,13 @@ function makePlayer(profile, room) {
     name: String(profile.name || "Player").slice(0, 16),
     color: profile.color || "#ffad54",
     slot: getFreeSlot(room),
-
     x: 0,
     y: 0,
     z: 5,
     rot: 0,
-
     vehicle: null,
     moving: false,
     jumping: false,
-
     hp: MAX_HP,
     lastPunch: 0
   };
@@ -173,6 +171,31 @@ function removePlayer(socket, code) {
   updateRoom(code);
 }
 
+function respawnPlayer(code, playerId, knockedOutPlayer) {
+  const room = rooms.get(code);
+  if (!room) return;
+
+  const player = room.players.get(playerId);
+
+  if (!player || player !== knockedOutPlayer) return;
+  if (player.hp > 0) return;
+
+  player.hp = MAX_HP;
+  player.x = 0;
+  player.y = 0;
+  player.z = 5;
+  player.rot = 0;
+  player.moving = false;
+  player.jumping = false;
+  player.vehicle = null;
+
+  updateRoom(code);
+
+  io.to(code).emit("playerRespawned", {
+    playerId
+  });
+}
+
 io.on("connection", socket => {
 
   socket.on("createRoom", (profile = {}, callback) => {
@@ -238,7 +261,14 @@ io.on("connection", socket => {
     const player = room.players.get(socket.id);
     const vehicle = room.vehicles.get(String(vehicleId));
 
-    if (!player || !vehicle) {
+    if (!player || player.hp <= 0) {
+      return callback?.({
+        ok: false,
+        error: "Kamu sedang KO."
+      });
+    }
+
+    if (!vehicle) {
       return callback?.({
         ok: false,
         error: "Mobil tidak ditemukan."
@@ -294,7 +324,7 @@ io.on("connection", socket => {
 
     const player = room.players.get(socket.id);
 
-    if (!player || !player.vehicle) {
+    if (!player || player.hp <= 0 || !player.vehicle) {
       return callback?.({ ok: false });
     }
 
@@ -317,7 +347,7 @@ io.on("connection", socket => {
     if (!room || !data) return;
 
     const player = room.players.get(socket.id);
-    if (!player) return;
+    if (!player || player.hp <= 0) return;
 
     const number = (value, fallback = 0) => {
       const n = Number(value);
@@ -360,7 +390,7 @@ io.on("connection", socket => {
     });
   });
 
-  // PUKULAN: server menentukan target dan damage.
+  // Server menentukan target pukulan.
   socket.on("punch", () => {
     const code = socket.data.room;
     const room = rooms.get(code);
@@ -368,6 +398,7 @@ io.on("connection", socket => {
     if (!room) return;
 
     const attacker = room.players.get(socket.id);
+
     if (!attacker || attacker.vehicle || attacker.hp <= 0) return;
 
     const now = Date.now();
@@ -376,7 +407,6 @@ io.on("connection", socket => {
 
     attacker.lastPunch = now;
 
-    // Semua pemain melihat animasi ayunan tangan.
     io.to(code).emit("playerPunch", {
       attackerId: socket.id
     });
@@ -409,9 +439,7 @@ io.on("connection", socket => {
     }
 
     if (!targetId) {
-      socket.emit("punchResult", {
-        hit: false
-      });
+      socket.emit("punchResult", { hit: false });
       return;
     }
 
@@ -429,35 +457,16 @@ io.on("connection", socket => {
     updateRoom(code);
 
     if (target.hp <= 0) {
+      target.moving = false;
+      target.jumping = false;
+
       io.to(code).emit("playerKnockedOut", {
         playerId: targetId
       });
 
-      const knockedOutPlayer = target;
-
       setTimeout(() => {
-        const currentRoom = rooms.get(code);
-        if (!currentRoom) return;
-
-        const currentPlayer = currentRoom.players.get(targetId);
-
-        if (currentPlayer !== knockedOutPlayer) return;
-        if (currentPlayer.hp > 0) return;
-
-        currentPlayer.hp = MAX_HP;
-        currentPlayer.x = 0;
-        currentPlayer.y = 0;
-        currentPlayer.z = 5;
-        currentPlayer.rot = 0;
-        currentPlayer.moving = false;
-        currentPlayer.jumping = false;
-
-        updateRoom(code);
-
-        io.to(code).emit("playerRespawned", {
-          playerId: targetId
-        });
-      }, 3000);
+        respawnPlayer(code, targetId, target);
+      }, RESPAWN_TIME);
     }
   });
 
